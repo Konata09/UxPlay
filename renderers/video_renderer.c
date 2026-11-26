@@ -480,21 +480,25 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
 #endif
         renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
         gst_bus_set_sync_handler(renderer_type[i]->bus, window_handle_bus_sync_handler, NULL, NULL);
-        gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
-        GstState state;
-        GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
-        if (ret == GST_STATE_CHANGE_SUCCESS) {
-            logger_log(logger, LOGGER_DEBUG, "Initialized GStreamer video renderer %d", i + 1);
-            if (hls_video && i == 0) {
-                renderer = renderer_type[i];
+        if (hls_video) {
+            gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
+            GstState state;
+            GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
+            if (ret == GST_STATE_CHANGE_SUCCESS) {
+                logger_log(logger, LOGGER_DEBUG, "Initialized GStreamer video renderer %d", i + 1);
+                if (i == 0) {
+                    renderer = renderer_type[i];
+                }
+            } else {
+                logger_log(logger, LOGGER_ERR, "Failed to initialize GStreamer video renderer %d", i + 1);
+                logger_log(logger, LOGGER_INFO, "\nPerhaps your GStreamer installation is missing some required plugins,"
+                           "\nor your choices of video options (-vs -vd -vc -fs etc.) are incompatible on"
+                           "\nthis computer architecture.  (An example: kmssink with fullscreen option -fs"
+                           "\nmay work on some systems, but fail on others)");
+                exit(1);
             }
         } else {
-            logger_log(logger, LOGGER_ERR, "Failed to initialize GStreamer video renderer %d", i + 1);
-            logger_log(logger, LOGGER_INFO, "\nPerhaps your GStreamer installation is missing some required plugins,"
-                       "\nor your choices of video options (-vs -vd -vc -fs etc.) are incompatible on"
-                       "\nthis computer architecture.  (An example: kmssink with fullscreen option -fs"
-                       "\nmay work on some systems, but fail on others)");
-            exit(1);
+            logger_log(logger, LOGGER_DEBUG, "Created GStreamer video renderer %d (deferred to NULL state)", i + 1);
         }
     }
 }
@@ -701,6 +705,7 @@ void video_renderer_stop() {
             gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
         }
         gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
+        gst_element_get_state (renderer->pipeline, NULL, NULL, 1000 * GST_MSECOND);
         //gst_element_set_state (renderer->playbin, GST_STATE_NULL);
      }
 }
@@ -955,7 +960,7 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
         }
         if (!hls_video || closed_window) {
             gst_bus_set_flushing(bus, TRUE);
-            gst_element_set_state (renderer->pipeline, GST_STATE_READY);
+            gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
             g_main_loop_quit( (GMainLoop *) loop);
         }
         break;
@@ -1101,15 +1106,35 @@ int video_renderer_choose_codec_and_size (bool video_is_jpeg, bool video_is_h265
 
     // code moved here from video_renderer_start
     GstState state;
-    const gchar *state_name = NULL;    
-    gst_element_set_state (renderer->pipeline, GST_STATE_PAUSED);
+    const gchar *state_name = NULL;
+    GstStateChangeReturn ret = gst_element_set_state (renderer->pipeline, GST_STATE_READY);
+    if (ret == GST_STATE_CHANGE_ASYNC) {
+        ret = gst_element_get_state(renderer->pipeline, &state, NULL, 1000 * GST_MSECOND);
+    }
+    if (ret == GST_STATE_CHANGE_FAILURE) {
+        logger_log(logger, LOGGER_ERR, "video pipeline failed to go into ready state");
+        gst_element_set_state(renderer->pipeline, GST_STATE_NULL);
+        renderer = NULL;
+        return -1;
+    }
+
+    ret = gst_element_set_state (renderer->pipeline, GST_STATE_PAUSED);
+    if (ret == GST_STATE_CHANGE_FAILURE) {
+        logger_log(logger, LOGGER_ERR, "video pipeline failed to go into paused state");
+        gst_element_set_state(renderer->pipeline, GST_STATE_NULL);
+        renderer = NULL;
+        return -1;
+    }
     gst_element_get_state(renderer->pipeline, &state, NULL, 1000 * GST_MSECOND);
     state_name = gst_element_state_get_name(state);
 
-    gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
+    ret = gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
     GstState old_state, new_state;
-    if (gst_element_get_state(renderer->pipeline, &old_state, &new_state, 100 * GST_MSECOND) == GST_STATE_CHANGE_FAILURE) {
-        g_error("video pipeline failed to go into playing state");
+    if (ret == GST_STATE_CHANGE_FAILURE ||
+        gst_element_get_state(renderer->pipeline, &old_state, &new_state, 100 * GST_MSECOND) == GST_STATE_CHANGE_FAILURE) {
+        logger_log(logger, LOGGER_ERR, "video pipeline failed to go into playing state");
+        gst_element_set_state(renderer->pipeline, GST_STATE_NULL);
+        renderer = NULL;
         return -1;
     }
     logger_log(logger, LOGGER_DEBUG, "video_pipeline state change from %s to %s\n",
